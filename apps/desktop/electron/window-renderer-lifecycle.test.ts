@@ -4,7 +4,6 @@ import { test } from 'vitest'
 
 import {
   installWindowRendererLifecycle,
-  pruneReloadTimes,
   shouldReloadAfterFailedLoad,
   shouldReloadAfterRendererGone
 } from './window-renderer-lifecycle'
@@ -76,13 +75,6 @@ function makeOptions(win: ReturnType<typeof makeFakeWindow>, kind = 'secondary',
 function flushDeferred(): Promise<void> {
   return new Promise(resolve => setImmediate(resolve))
 }
-
-test('pruneReloadTimes drops timestamps outside the rolling window', () => {
-  const now = 100_000
-
-  assert.deepEqual(pruneReloadTimes([100_000, 90_000, 39_999], now, 60_000), [100_000, 90_000])
-  assert.deepEqual(pruneReloadTimes([], now, 60_000), [])
-})
 
 test('shouldReloadAfterRendererGone reloads crashed/oom/killed on a live window', () => {
   assert.deepEqual(shouldReloadAfterRendererGone({ reason: 'crashed', isDestroyed: false, recentReloadTimes: [] }), {
@@ -583,4 +575,43 @@ test('a killed renderer is never reloaded or surfaced after close or during an i
   assert.equal(closed.reloadCalls.length, 0)
   assert.equal(live.reloadCalls.length, 0)
   assert.equal(terminated.length, 0)
+})
+
+test('onRendererGone observes a live-window renderer loss but never teardown, and cannot break recovery', async () => {
+  const gone: unknown[] = []
+  let quitting = false
+
+  const makeWindow = () => {
+    const win = makeFakeWindow()
+
+    const { options } = makeOptions(win, 'main', {
+      isIntentionalTeardown: () => quitting,
+      onRendererGone: (reason: unknown) => {
+        gone.push(reason)
+
+        throw new Error('observer failure')
+      }
+    })
+
+    installWindowRendererLifecycle(win, options)
+
+    return win
+  }
+
+  const live = makeWindow()
+  live.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 3 })
+  await flushDeferred()
+
+  assert.deepEqual(gone, ['crashed'])
+  assert.equal(live.reloadCalls.length, 1)
+
+  const closed = makeWindow()
+  closed.setDestroyed(true)
+  closed.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 9 })
+
+  quitting = true
+  const tearingDown = makeWindow()
+  tearingDown.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 9 })
+
+  assert.deepEqual(gone, ['crashed'])
 })
